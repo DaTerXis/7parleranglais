@@ -1,0 +1,3 @@
+playwright>=1.44.0
+openai-whisper>=20231117
+requests>=2.31.0
