@@ -27,7 +27,7 @@ from playwright.async_api import async_playwright, Page
 #  CONFIG — Modifie ici
 # ═══════════════════════════════════════════════════════════
  
-EMAIL    = "" #met ton e mail ici
+EMAIL    = ""
 PASSWORD = ""  # met ton password ici
  
 BASE_URL            = "https://user.7speaking.com"
@@ -101,19 +101,41 @@ Reply ONLY with JSON, no explanation, no markdown: {{"correct": <number 1-based>
     data = json.loads(raw)
     return int(data["correct"]) - 1
  
-def ask_fill_blank(question: str, hint_letter: str) -> str:
-    """Compléter la phrase → retourne le mot manquant."""
-    hint_info = f"The missing word starts with '{hint_letter}'." if hint_letter else ""
-    prompt = f"""Complete this English sentence. {hint_info}
- 
+def ask_fill_blank(question: str, hint_tuple) -> str:
+    """
+    Compléter la phrase a trou.
+    hint_tuple = (hint_full_text, first_letter)  ou  string legacy
+    """
+    if isinstance(hint_tuple, tuple):
+        hint_full, letter = hint_tuple
+    else:
+        hint_full, letter = hint_tuple, ""
+
+    letter_constraint = f"The missing word MUST start with the letter '{letter}'." if letter else ""
+    hint_line = f"Hint from the exercise: {hint_full}" if hint_full and hint_full.strip() != "Indice :" else ""
+
+    prompt = f"""You are an English language expert. Complete the blank in this English sentence.
+
 Sentence: {question}
- 
-Reply ONLY with JSON, no explanation, no markdown: {{"word": "<the missing word>"}}"""
+{hint_line}
+{letter_constraint}
+
+Rules:
+- Reply with ONE single word only (the word that fills the blank ____)
+- The word must fit grammatically and semantically
+- Do NOT include the full sentence, only the missing word
+- Reply ONLY with JSON: {{"word": "<single missing word>"}}"""
+
     raw = re.sub(r"```json|```", "", ollama(prompt)).strip()
     match = re.search(r'\{.*?\}', raw, re.DOTALL)
     if match:
         raw = match.group()
-    return json.loads(raw)["word"]
+    word = json.loads(raw)["word"].strip().strip('"').strip("'")
+    # Sécurité : si Ollama renvoie une phrase entière, prendre le premier mot qui commence par la bonne lettre
+    if " " in word:
+        candidates = [w for w in word.split() if not letter or w.lower().startswith(letter.lower())]
+        word = candidates[0] if candidates else word.split()[0]
+    return word
  
 def ask_audio_mcq(transcript: str, question: str, choices: list) -> int:
     """Compréhension orale → index de la bonne réponse."""
@@ -230,16 +252,20 @@ async def go_to_thematic_news(page: Page):
 async def pick_random_theme(page: Page) -> bool:
     """Clique sur une thématique aléatoire parmi les cards."""
     log("Sélection d'une thématique aléatoire...", "STEP")
-    # Les cards sont des liens avec images et titres
-    themes = await page.query_selector_all("a[href*='/workshop/news-based-lessons/video-by-topics/']")
+ 
+    # Attendre que les cards soient chargées
+    try:
+        await page.wait_for_selector("a[href*='/video-by-theme/']", timeout=8000)
+    except:
+        log("Timeout attente thèmes", "WARN")
+ 
+    themes = await page.query_selector_all("a[href*='/video-by-theme/']")
     visible = [t for t in themes if await t.is_visible()]
-    if not visible:
-        # Fallback sur toutes les cards cliquables avec image
-        visible = await page.query_selector_all(".MuiCard-root a, [class*='card'] a, figure a")
-        visible = [v for v in visible if await v.is_visible()]
+ 
     if not visible:
         log("Aucune thématique trouvée", "WARN")
         return False
+ 
     pick = random.choice(visible)
     name = await pick.inner_text()
     log(f"Thème choisi: {name.strip()[:40]}", "OK")
@@ -251,44 +277,48 @@ async def pick_random_theme(page: Page) -> bool:
 async def pick_unfinished_quiz(page: Page) -> bool:
     """Sélectionne un quiz non terminé dans la thématique."""
     log("Recherche d'un quiz non terminé...", "STEP")
-    all_items = await page.query_selector_all(
-        "a[href*='/lesson/'], a[href*='/cours/'], a[href*='/quiz/'], "
-        "[class*='lesson-item'] a, [class*='course-card'] a, .lesson a, article a"
-    )
-    unfinished = []
-    for item in all_items:
-        if not await item.is_visible():
-            continue
-        parent_html = await item.evaluate("el => el.closest('article,li,div')?.outerHTML || ''")
-        is_done = any(kw in parent_html.lower() for kw in [
-            "completed", "done", "check", "fa-check", "finished",
-            "terminé", "bg-success", "text-success", "color:rgb(0,188"
-        ])
-        if not is_done:
-            unfinished.append(item)
+    log(f"URL actuelle: {page.url}", "INFO")
  
-    if not unfinished:
-        log("Tous les quiz de ce thème sont terminés, changement de thème...", "WARN")
+    await asyncio.sleep(3)  # laisser React finir le rendu
+ 
+    # Compter via JS comme dans la console du navigateur
+    count = await page.evaluate("document.querySelectorAll(\"div[class*='plainItem']\").length")
+    log(f"Cards trouvées via JS: {count}", "INFO")
+ 
+    if count == 0:
+        log("Aucun quiz trouvé dans ce thème", "WARN")
         return False
  
-    pick = random.choice(unfinished[:10])
-    title = await pick.inner_text()
-    log(f"Quiz sélectionné: {title.strip()[:60]}", "OK")
-    await pick.click()
+    # Cliquer sur une card aléatoire directement via JS
+    clicked = await page.evaluate("""
+        () => {
+            const items = document.querySelectorAll("div[class*='plainItem']");
+            if (items.length === 0) return '';
+            const pick = items[Math.floor(Math.random() * Math.min(items.length, 10))];
+            const title = pick.innerText;
+            pick.click();
+            return title;
+        }
+    """)
+ 
+    if not clicked:
+        log("Clic JS échoué", "WARN")
+        return False
+ 
+    log(f"Quiz sélectionné: {clicked.strip()[:60]}", "OK")
     await page.wait_for_load_state("networkidle")
     await asyncio.sleep(2)
     return True
  
 async def skip_to_test(page: Page):
-    """Passe la vidéo et clique sur 'Test de compréhension'."""
+    """Clique sur 'Test de compréhension' pour passer la vidéo."""
     log("Passage au test de compréhension...", "STEP")
     for sel in [
+        "[class*='testTab']",
+        "[class*='appBarTabs__testTab']",
         "button:has-text('Test de compréhension')",
-        "a:has-text('Test de compréhension')",
-        "button:has-text('Passer au test')",
-        "[class*='test'] button",
-        "a[href*='test']",
-        "button:has-text('Commencer')",
+        "div:has-text('Test de compréhension')",
+        "[role='button']:has-text('Test')",
     ]:
         btn = await page.query_selector(sel)
         if btn and await btn.is_visible():
@@ -306,16 +336,33 @@ async def skip_to_test(page: Page):
 # ═══════════════════════════════════════════════════════════
  
 async def detect_question_type(page: Page) -> str:
-    """Retourne: 'mcq' | 'fill' | 'audio' | 'unknown'"""
+    """
+    Retourne: 'mcq' | 'fill' | 'audio' | 'unknown'
+    Basé sur le DOM réel de user.7speaking.com (Material-UI / React).
+    """
     has_audio = bool(await page.query_selector("audio"))
-    has_radio  = bool(await page.query_selector("input[type='radio'], [class*='choice'], [class*='answer']"))
-    has_input  = bool(await page.query_selector("input[type='text']:not([type='hidden']), input.fill, [class*='fill']"))
- 
+
+    # Fill : input MUI avec placeholder "Saisissez votre réponse"
+    has_input = bool(await page.query_selector(
+        "input.MuiInputBase-input, "
+        "input[placeholder*='Saisissez'], "
+        "input[placeholder*='votre'], "
+        ".MuiTextField-root input"
+    ))
+
+    # MCQ : boutons de réponse dans l'answer-container
+    has_mcq = bool(await page.query_selector(
+        "div[class*='answer-container'] button, "
+        ".answer-container button, "
+        "span[class*='question__customLabel'], "
+        "span[class*='question_customLabel']"
+    ))
+
     if has_audio:
         return "audio"
     if has_input:
         return "fill"
-    if has_radio:
+    if has_mcq:
         return "mcq"
     return "unknown"
  
@@ -324,61 +371,139 @@ async def detect_question_type(page: Page) -> str:
 # ═══════════════════════════════════════════════════════════
  
 async def get_question_text(page: Page) -> str:
+    """
+    DOM 7speaking : <h2 class="MuiTypography-root question__title ...">
+    """
     for sel in [
-        "[class*='question-text']", "[class*='question_text']",
-        ".question p", "h2.question", "[data-question]",
-        "[class*='statement']", "[class*='enonce']",
-        "p.question", ".quiz-question p", "[class*='quiz'] p",
+        "h2[class*='question__title']",
+        "h2[class*='question_title']",
+        ".question__title",
+        "h2.MuiTypography-h2",
+        "[class*='question-container'] h2",
+        "[class*='question_container'] h2",
+        "h2.MuiTypography-root",
     ]:
-        els = await page.query_selector_all(sel)
-        texts = []
-        for el in els:
+        el = await page.query_selector(sel)
+        if el and await el.is_visible():
             t = (await el.inner_text()).strip()
             if t and len(t) > 5:
-                texts.append(t)
-        if texts:
-            return " ".join(texts)
-    body = await page.evaluate("document.body.innerText")
-    lines = [l.strip() for l in body.split("\n") if len(l.strip()) > 10]
-    return lines[0] if lines else ""
+                return t
+    # Fallback JS
+    return await page.evaluate("""
+        () => {
+            const h2s = [...document.querySelectorAll('h2')];
+            const q = h2s.find(el => el.offsetParent && el.innerText.trim().length > 10);
+            return q ? q.innerText.trim() : '';
+        }
+    """)
  
 async def get_choices(page: Page) -> list:
-    """Retourne liste de dicts {text, element}"""
-    for sel in [
-        "label[for*='answer']", "label[for*='choice']",
-        "[class*='answer'] label", "[class*='choice'] label",
-        "input[type='radio'] + label", "input[type='radio'] ~ span",
-        ".option label", "[class*='option'] label",
-        "button[class*='answer']", "button[class*='choice']",
-        "[class*='answer-item']", "[class*='choice-item']",
-        "li[class*='answer']", "li[class*='choice']",
-    ]:
-        els = await page.query_selector_all(sel)
-        visible = []
-        for el in els:
-            if await el.is_visible():
-                t = (await el.inner_text()).strip()
-                if t:
-                    visible.append({"text": t, "element": el})
-        if len(visible) >= 2:
-            return visible
+    """
+    DOM 7speaking :
+      <div class="answer-container">
+        <button class="MuiButton-containedSecondary ...">
+          <span class="question__customLabel">comes</span>
+        </button>
+      </div>
+    On cible les spans pour le texte et on remonte au button pour cliquer.
+    """
+    SKIP = {"Valider", "Suivant", "Next", "OK", "Continuer", "Retour", "Précédent", "Skip"}
+
+    # 1. Essai précis : spans label dans answer-container
+    spans = await page.query_selector_all(
+        "div[class*='answer-container'] span[class*='question__customLabel'], "
+        "div[class*='answer-container'] span[class*='question_customLabel'], "
+        ".answer-container span[class*='customLabel']"
+    )
+    results = []
+    for span in spans:
+        if not await span.is_visible():
+            continue
+        t = (await span.inner_text()).strip()
+        if not t or t in SKIP:
+            continue
+        # Remonte au button parent
+        btn = await span.evaluate_handle("el => el.closest('button')")
+        el = btn.as_element() if btn else span
+        results.append({"text": t, "element": el})
+    if len(results) >= 2:
+        return results
+
+    # 2. Fallback : tous les boutons de l'answer-container
+    btns = await page.query_selector_all(
+        "div[class*='answer-container'] button, .answer-container button"
+    )
+    results = []
+    for btn in btns:
+        if not await btn.is_visible():
+            continue
+        t = (await btn.inner_text()).strip()
+        if not t or t in SKIP:
+            continue
+        results.append({"text": t, "element": btn})
+    if len(results) >= 2:
+        return results
+
     return []
  
 async def get_fill_input_and_hint(page: Page):
-    """Retourne (input_element, hint_letter)"""
-    for sel in ["input[type='text']", "input.fill", "[class*='fill'] input", "[class*='blank'] input"]:
-        inp = await page.query_selector(sel)
-        if inp and await inp.is_visible():
-            hint = ""
-            for hsel in ["[class*='hint']", "[class*='indice']", "[class*='letter']", ".first-letter", "small"]:
-                hel = await page.query_selector(hsel)
-                if hel:
-                    t = (await hel.inner_text()).strip()
-                    if t:
-                        hint = t[0].upper()
-                        break
-            return inp, hint
-    return None, ""
+    """
+    Retourne (input_element, hint_full_text).
+    DOM 7speaking :
+      - input : <input class="MuiInputBase-input" placeholder="Saisissez votre réponse">
+      - indice : un élément contenant "Indice : A word beginning with an d"
+                 => on retourne le texte COMPLET pour donner max contexte à Ollama
+    """
+    inp = None
+    for sel in [
+        "input.MuiInputBase-input",
+        "input[placeholder*='Saisissez']",
+        "input[placeholder*='votre']",
+        ".MuiTextField-root input",
+        "input[type='text']",
+    ]:
+        candidate = await page.query_selector(sel)
+        if candidate and await candidate.is_visible():
+            # Vérifie que ce n'est pas un champ de recherche ou login
+            ph = await candidate.get_attribute("placeholder") or ""
+            autocomplete = await candidate.get_attribute("autocomplete") or ""
+            if autocomplete in ("username", "email", "password"):
+                continue
+            inp = candidate
+            break
+
+    if not inp:
+        return None, ""
+
+    # Cherche l'indice — peut contenir "Indice : A word beginning with an d"
+    hint_full = ""
+    hint_el = await page.evaluate_handle("""
+        () => {
+            // Cherche un élément visible qui contient "Indice"
+            const all = [...document.querySelectorAll('p, span, div, li')];
+            return all.find(el =>
+                el.offsetParent &&
+                el.children.length === 0 &&
+                el.innerText.includes('Indice')
+            ) || null;
+        }
+    """)
+    if hint_el and hint_el.as_element():
+        hint_full = (await hint_el.as_element().inner_text()).strip()
+
+    # Extraction robuste de la lettre depuis l'indice
+    letter = ""
+    if hint_full:
+        # "Indice : A word beginning with an d" => "d"
+        m = re.search(r"beginning with an?\s+([a-zA-Z])", hint_full, re.IGNORECASE)
+        if m:
+            letter = m.group(1).lower()
+        # "Indice : d" => "d"  (indice court = juste la lettre)
+        elif re.match(r"Indice\s*:\s*([a-zA-Z])$", hint_full.strip()):
+            letter = re.match(r"Indice\s*:\s*([a-zA-Z])", hint_full.strip()).group(1).lower()
+
+    log(f"  Indice brut: '{hint_full}' → lettre: '{letter}'", "INFO")
+    return inp, (hint_full, letter)
  
 async def get_audio_src(page: Page) -> str:
     audio = await page.query_selector("audio")
@@ -421,29 +546,55 @@ async def answer_mcq(page: Page, q_num: int):
         log(f"Erreur clic choix: {e}", "ERR")
  
 async def answer_fill(page: Page, q_num: int):
-    question  = await get_question_text(page)
-    inp, hint = await get_fill_input_and_hint(page)
- 
+    question          = await get_question_text(page)
+    inp, hint_tuple   = await get_fill_input_and_hint(page)
+
     if not inp:
         log("FILL: input non trouvé", "WARN")
         return
- 
-    log(f"FILL: {question[:80]} [indice: {hint}]", "INFO")
- 
+
+    hint_full = hint_tuple[0] if isinstance(hint_tuple, tuple) else hint_tuple
+    letter    = hint_tuple[1] if isinstance(hint_tuple, tuple) else ""
+    log(f"FILL: {question[:80]}", "INFO")
+    log(f"FILL indice: '{hint_full}' | lettre: '{letter}'", "INFO")
+
     try:
-        word = ask_fill_blank(question, hint)
+        word = ask_fill_blank(question, hint_tuple)
     except Exception as e:
         log(f"Ollama FILL erreur: {e}", "ERR")
-        word = hint + "..." if hint else "the"
- 
+        word = letter + "rop" if letter else "drop"   # fallback plausible
+
+    # 15% de fausse réponse volontaire
     if random.random() >= CORRECT_ANSWER_RATE:
-        word = hint + "xyz" if hint else "wrong"
-        log("✗ Fausse réponse volontaire", "WARN")
- 
+        wrong_word = (letter or "x") + "wrong"
+        log(f"✗ Fausse réponse volontaire ({word} → {wrong_word})", "WARN")
+        word = wrong_word
+    else:
+        log(f"✓ Mot trouvé: {word}", "OK")
+
     human_sleep(*THINK)
-    human_sleep(*CLICK)
+
+    # ── Saisie React-compatible ──────────────────────────────────────────────
+    # inp.fill() ne déclenche pas les events React (onChange) → le bouton Valider
+    # reste désactivé. Solution : cliquer, vider via triple-click + delete, puis
+    # taper lettre par lettre avec dispatchEvent pour forcer React à réagir.
     await inp.click()
-    await inp.fill(word)
+    await asyncio.sleep(0.3)
+
+    # Vide le champ proprement
+    await inp.evaluate("el => { el.value = ''; el.dispatchEvent(new Event('input', {bubbles:true})); }")
+    await asyncio.sleep(0.2)
+
+    # Tape lettre par lettre (déclenche les events natifs que React écoute)
+    await inp.type(word, delay=random.randint(80, 150))
+    await asyncio.sleep(0.3)
+
+    # Force un dernier event input/change au cas où
+    await inp.evaluate("""el => {
+        el.dispatchEvent(new Event('input',  {bubbles: true}));
+        el.dispatchEvent(new Event('change', {bubbles: true}));
+    }""")
+    await asyncio.sleep(0.5)
     log(f"Saisi: {word}", "OK")
  
 async def answer_audio(page: Page, q_num: int):
@@ -487,21 +638,44 @@ async def answer_audio(page: Page, q_num: int):
         log(f"Erreur clic audio: {e}", "ERR")
  
 async def click_next_question(page: Page) -> bool:
-    """Clique sur Suivant / Valider."""
-    for sel in [
-        "button:has-text('Suivant')", "button:has-text('Next')",
-        "button:has-text('Valider')", "button:has-text('Confirmer')",
-        "button:has-text('OK')", "button:has-text('Continuer')",
-        "[class*='next'] button", "[class*='submit'] button",
-        "button[type='submit']", ".btn-next", ".btn-submit",
-        "button:has-text('>')",
-    ]:
-        btn = await page.query_selector(sel)
+    """
+    Clique sur Valider puis, si besoin, sur Suivant.
+    Sur 7speaking le flux est :
+      1. Répondre  →  cliquer "Valider"  (bouton rose MuiButton-containedPrimary)
+      2. Feedback affiché  →  cliquer "Suivant" pour passer à la prochaine question
+    On gère les deux en un seul appel.
+    """
+    LABELS = ["Valider", "Suivant", "Next", "Continuer", "Confirmer", "OK"]
+
+    for label in LABELS:
+        try:
+            # Attend max 3s que le bouton soit activé (évite le timeout de 30s)
+            btn = await page.wait_for_selector(
+                f"button:has-text('{label}')",
+                state="visible",
+                timeout=3000
+            )
+            if btn and await btn.is_enabled():
+                human_sleep(0.4, 1.0)
+                await btn.click()
+                await asyncio.sleep(1.5)
+                log(f"→ '{label}' cliqué", "INFO")
+                return True
+        except Exception:
+            continue
+
+    # Fallback : cherche n'importe quel bouton primaire activé
+    try:
+        btn = await page.query_selector("button.MuiButton-containedPrimary")
         if btn and await btn.is_visible() and await btn.is_enabled():
-            human_sleep(0.5, 1.5)
+            human_sleep(0.4, 1.0)
             await btn.click()
             await asyncio.sleep(1.5)
+            log("→ MuiButton-containedPrimary cliqué (fallback)", "INFO")
             return True
+    except Exception:
+        pass
+
     return False
  
 # ═══════════════════════════════════════════════════════════
@@ -509,32 +683,60 @@ async def click_next_question(page: Page) -> bool:
 # ═══════════════════════════════════════════════════════════
  
 async def run_quiz(page: Page) -> int:
-    """Passe toutes les questions d'un quiz. Retourne le nb de questions répondues."""
-    count = 0
-    max_q = 30
- 
+    """
+    Passe toutes les questions d'un quiz.
+    Correctif double-question : on mémorise l'URL + texte de la question
+    pour détecter si la page a vraiment changé avant de répondre à nouveau.
+    """
+    count     = 0
+    max_q     = 30
+    last_q    = ""   # texte de la dernière question traitée
+    stall     = 0    # compteur de tours sans progression
+
     async def is_quiz_done():
         for sel in [
-            "button:has-text('Terminer')", "a:has-text('Terminer')",
+            "button:has-text('Terminer')",
             "[class*='result']", "[class*='score']", "[class*='recap']",
             "h1:has-text('Résultat')", "h2:has-text('Score')",
+            "[class*='completion']",
         ]:
             el = await page.query_selector(sel)
             if el and await el.is_visible():
                 return True
         return False
- 
+
+    # Attend que la première question soit visible
+    await asyncio.sleep(2)
+
     while count < max_q:
         await asyncio.sleep(1)
- 
+
         if await is_quiz_done():
-            log(f"Quiz terminé après {count} questions", "OK")
+            log(f"Quiz terminé après {count} questions ✓", "OK")
             break
- 
-        qtype = await detect_question_type(page)
-        count += 1
+
+        # ── Détecte la question courante ──────────────────────────────────
+        qtype   = await detect_question_type(page)
+        cur_q   = await get_question_text(page)
+
+        # Si même question qu'avant → on est sur l'écran de feedback "Valider"
+        # ou la page n'a pas encore changé : on clique Suivant et on attend
+        if cur_q and cur_q == last_q:
+            log("Même question détectée → attente changement page...", "WARN")
+            await click_next_question(page)
+            await asyncio.sleep(2)
+            stall += 1
+            if stall > 4:
+                log("Bloqué sur la même question, on passe", "ERR")
+                break
+            continue
+        stall = 0
+
+        # ── Nouvelle question ─────────────────────────────────────────────
+        count  += 1
+        last_q  = cur_q
         log(f"─── Q#{count} [{qtype}] ───────────────────────")
- 
+
         if qtype == "mcq":
             await answer_mcq(page, count)
         elif qtype == "fill":
@@ -542,17 +744,32 @@ async def run_quiz(page: Page) -> int:
         elif qtype == "audio":
             await answer_audio(page, count)
         else:
-            log("Type de question inconnu, tentative MCQ...", "WARN")
+            log("Type inconnu → tentative MCQ", "WARN")
             await answer_mcq(page, count)
- 
+
+        # ── Clique Valider puis Suivant ───────────────────────────────────
         moved = await click_next_question(page)
         if not moved:
             await asyncio.sleep(2)
             if await is_quiz_done():
                 break
-            log("Pas de bouton Suivant trouvé, attente...", "WARN")
-            await asyncio.sleep(3)
- 
+            # Dernier recours : cherche n'importe quel bouton activé
+            fallback = await page.evaluate("""
+                () => {
+                    const btns = [...document.querySelectorAll('button')];
+                    const b = btns.find(b => !b.disabled && b.offsetParent &&
+                        ['Valider','Suivant','Next','OK','Continuer'].includes(b.innerText.trim()));
+                    if (b) { b.click(); return b.innerText.trim(); }
+                    return '';
+                }
+            """)
+            if fallback:
+                log(f"→ Fallback JS cliqué: '{fallback}'", "WARN")
+                await asyncio.sleep(1.5)
+            else:
+                log("Aucun bouton trouvé, attente 3s...", "WARN")
+                await asyncio.sleep(3)
+
     return count
  
 async def close_quiz_results(page: Page):
