@@ -1,0 +1,4 @@
+venv# Environnement virtuel
+venv/
+.venv/
+env/
