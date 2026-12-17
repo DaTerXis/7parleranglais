@@ -4,8 +4,11 @@
 # ═══════════════════════════════════════════════════════════
 
 # Identifiants My7Speaking
-EMAIL    = ""
-PASSWORD = ""
+try:
+    from config_local import EMAIL, PASSWORD   # fichier local, ignoré par git
+except ImportError:
+    EMAIL    = ""   # crée config_local.py avec EMAIL = "..." et PASSWORD = "..."
+    PASSWORD = ""
 
 # URL de base du site
 BASE_URL = "https://user.7speaking.com"

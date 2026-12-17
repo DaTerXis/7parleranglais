@@ -16,7 +16,7 @@ import config
 from utils import log, human_sleep, maybe_wrong
 from ai import (ask_mcq, ask_fill_blank, ask_audio_mcq,
                 parse_hint, transcribe_audio)
-from browser import robust_click
+from browser import robust_click, dismiss_overlays, spa_goto
 
 
 # ───────────────────────────────────────────────────────────
@@ -28,7 +28,11 @@ async def detect_question_type(page: Page) -> str:
     Retourne 'mcq' | 'fill' | 'audio' | 'unknown'.
     Priorité : audio > fill > mcq.
     """
-    if await page.query_selector("audio"):
+    # Seulement un lecteur audio DANS la carte de la question
+    # (le lecteur de la vidéo/news peut rester dans le DOM et fausser la détection)
+    if await page.query_selector(
+        "div[class*='question-container'] audio, div.question audio, form.question__form audio"
+    ):
         return "audio"
 
     if await page.query_selector(
@@ -169,7 +173,9 @@ async def get_fill_input_and_hint(page: Page) -> tuple:
 
 async def get_audio_src(page: Page) -> str:
     """Extrait le src de la balise <audio>."""
-    audio = await page.query_selector("audio")
+    audio = await page.query_selector(
+        "div[class*='question-container'] audio, div.question audio, form.question__form audio"
+    ) or await page.query_selector("audio")
     if not audio:
         return ""
     src = await audio.get_attribute("src")
@@ -373,6 +379,19 @@ async def click_next_question(page: Page) -> bool:
 #  BOUCLE QUIZ
 # ───────────────────────────────────────────────────────────
 
+async def dump_debug(page: Page, name: str) -> None:
+    """Capture d'écran + HTML quand le bot est bloqué, pour diagnostiquer."""
+    try:
+        d = os.path.join(tempfile.gettempdir(), "7speaking_debug")
+        os.makedirs(d, exist_ok=True)
+        await page.screenshot(path=os.path.join(d, f"{name}.png"))
+        with open(os.path.join(d, f"{name}.html"), "w") as f:
+            f.write(await page.content())
+        log(f"  Debug enregistré: {d}/{name}.png", "WARN")
+    except Exception:
+        pass
+
+
 async def run_quiz(page: Page) -> int:
     """
     Boucle sur toutes les questions d'un quiz jusqu'à la fin.
@@ -383,6 +402,7 @@ async def run_quiz(page: Page) -> int:
     max_q  = 40
     last_q = ""
     stall  = 0
+    intro_tries = 0
 
     async def is_done() -> bool:
         for sel in ["button:has-text('Terminer')", "[class*='result']", "[class*='score']",
@@ -397,6 +417,7 @@ async def run_quiz(page: Page) -> int:
 
     while count < max_q:
         await asyncio.sleep(1)
+        await dismiss_overlays(page)   # pop-ups / visite guidée entre les sections
 
         if await is_done():
             log(f"Quiz terminé après {count} questions ✓", "OK")
@@ -405,8 +426,38 @@ async def run_quiz(page: Page) -> int:
         qtype = await detect_question_type(page)
         cur_q = await get_question_text(page)
 
+        # Écran intermédiaire (ex. "Welcome" entre deux sections) : pas une question
+        has_answers = await page.locator(
+            "div[class*='answer-container'] button:visible, input.MuiInputBase-input:visible"
+        ).count()
+        has_title = await page.locator("h2[class*='question__title']").count()
+        if (not has_title and not has_answers) or cur_q.strip().lower() in ("welcome", "bienvenue"):
+            intro_tries += 1
+            if intro_tries == 1:
+                await dump_debug(page, f"intro_q{count}")
+            log(f"Écran intermédiaire ('{cur_q[:30]}') → recherche d'un bouton pour continuer", "WARN")
+            await dismiss_overlays(page)
+            for label in ["Commencer", "Démarrer", "Start", "C'est parti", "Continuer",
+                          "Suivant", "Next", "OK"]:
+                b = page.locator(f"button:has-text(\"{label}\")").last
+                try:
+                    if await b.is_visible() and await b.is_enabled():
+                        await b.click(timeout=4000)
+                        log(f"  → '{label}' cliqué", "INFO")
+                        break
+                except Exception:
+                    pass
+            await asyncio.sleep(2)
+            if intro_tries > 5:
+                log("Bloqué sur un écran intermédiaire → abandon du quiz", "ERR")
+                break
+            continue
+        intro_tries = 0
+
         if cur_q and cur_q == last_q:
             log("⚠ Même question (feedback) → clic Suivant", "WARN")
+            if stall == 1:
+                await dump_debug(page, f"stall_q{count}")
             await click_next_question(page)
             await asyncio.sleep(2)
             stall += 1
@@ -454,6 +505,5 @@ async def close_quiz_results(page: Page) -> None:
             await page.wait_for_load_state("networkidle")
             await asyncio.sleep(2)
             return
-    log("Bouton fermeture non trouvé → retour navigateur", "WARN")
-    await page.go_back()
-    await asyncio.sleep(2)
+    log("Bouton fermeture non trouvé → retour accueil (navigation interne)", "WARN")
+    await spa_goto(page, "/home")

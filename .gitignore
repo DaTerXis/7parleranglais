@@ -2,3 +2,9 @@ venv# Environnement virtuel
 venv/
 .venv/
 env/
+# Identifiants locaux
+config_local.py
+
+# Cache Python
+__pycache__/
+*.pyc

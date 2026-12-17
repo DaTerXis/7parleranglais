@@ -26,7 +26,7 @@ from playwright.async_api import async_playwright, Page
 
 import config
 from utils import log, human_sleep
-from browser import (login, go_to_thematic_news, pick_random_theme,
+from browser import (login, spa_goto, go_to_thematic_news, pick_random_theme,
                      pick_unfinished_quiz, skip_to_test,
                      ensure_logged_in, reset_click_failures,
                      record_click_failure, get_click_failures,
@@ -48,40 +48,40 @@ async def get_time_spent(page: Page) -> float:
     Retourne -1.0 en cas d'échec.
     """
     try:
-        current_url = page.url
-        await page.goto(
-            "https://user.7speaking.com/user/progress?to=timespent",
-            wait_until="networkidle",
-            timeout=20000,
-        )
-        await asyncio.sleep(3)
+        # Navigation interne (un page.goto bloque sur le spinner) — la page
+        # /user/progress redirige désormais vers /home, qui affiche "TEMPS PASSÉ".
+        await spa_goto(page, "/home")
+        try:
+            await page.wait_for_function(
+                "() => /TEMPS PASS/i.test(document.body.innerText)", timeout=15000)
+        except Exception:
+            # Fallback : lien "My7Speaking" du menu
+            try:
+                await page.locator("a[href='/home']").first.click(timeout=5000)
+                await page.wait_for_function(
+                    "() => /TEMPS PASS/i.test(document.body.innerText)", timeout=15000)
+            except Exception:
+                pass
 
-        # Cherche le texte "XXhYY" dans les cards de progression
+        # Texte qui suit le libellé "TEMPS PASSÉ" : "27mn", "25h57", "3h"...
         time_text = await page.evaluate("""
             () => {
-                // Cible la card "TEMPS PASSÉ" contenant un texte de forme "25h57"
-                const allEls = [...document.querySelectorAll('*')];
-                for (const el of allEls) {
-                    if (el.children.length > 0) continue;   // feuilles uniquement
-                    const t = el.innerText ? el.innerText.trim() : '';
-                    if (/^\\d{1,3}h\\d{2}$/.test(t)) return t;
-                }
-                return '';
+                const txt = document.body.innerText;
+                const m = txt.match(/TEMPS PASS[ÉE]\\s*\\n?\\s*([0-9]+\\s*h\\s*[0-9]*|[0-9]+\\s*mn)/i);
+                return m ? m[1].replace(/\\s+/g, '') : '';
             }
         """)
 
-        # Retourne à la page précédente
-        await page.goto(current_url, wait_until="networkidle", timeout=20000)
-        await asyncio.sleep(2)
-
         if not time_text:
-            log("Temps passé non trouvé sur la page progression", "WARN")
+            log("Temps passé non trouvé sur la page d'accueil", "WARN")
             return -1.0
 
-        parts = time_text.lower().split("h")
-        hours   = float(parts[0])
-        minutes = float(parts[1]) if len(parts) > 1 and parts[1] else 0.0
-        total   = hours + minutes / 60.0
+        t = time_text.lower()
+        if t.endswith("mn"):
+            total = float(t[:-2]) / 60.0
+        else:
+            hours, _, minutes = t.partition("h")
+            total = float(hours) + (float(minutes) if minutes else 0.0) / 60.0
         log(f"Temps passé détecté : {time_text} → {total:.2f}h", "INFO")
         return total
 
@@ -114,28 +114,31 @@ async def main(max_quizzes: int, headless: bool) -> None:
             },
         )
 
-        context = await browser.new_context(
-            viewport   = {"width": 1280, "height": 900},
-            user_agent = (
-                "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) "
-                "Gecko/20100101 Firefox/125.0"
-            ),
-        )
+        async def new_session():
+            """Nouveau contexte navigateur + login (récupération quand la page est bloquée)."""
+            ctx = await browser.new_context(
+                viewport   = {"width": 1280, "height": 900},
+                user_agent = (
+                    "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) "
+                    "Gecko/20100101 Firefox/125.0"
+                ),
+            )
+            pg = await ctx.new_page()
 
-        page = await context.new_page()
+            # Script de maintien de la visibilité — empêche le site de
+            # détecter que l'onglet est en arrière-plan (log time continue).
+            await pg.add_init_script("""
+                Object.defineProperty(document, 'hidden',         {get: () => false,     configurable: true});
+                Object.defineProperty(document, 'visibilityState',{get: () => 'visible', configurable: true});
+                document.addEventListener('visibilitychange',
+                    e => { e.stopImmediatePropagation(); e.preventDefault(); }, true);
+                window.addEventListener('blur',
+                    e => { e.stopImmediatePropagation(); e.preventDefault(); }, true);
+            """)
+            await login(pg)
+            return ctx, pg
 
-        # Script de maintien de la visibilité — empêche le site de
-        # détecter que l'onglet est en arrière-plan (log time continue).
-        await page.add_init_script("""
-            Object.defineProperty(document, 'hidden',         {get: () => false,     configurable: true});
-            Object.defineProperty(document, 'visibilityState',{get: () => 'visible', configurable: true});
-            document.addEventListener('visibilitychange',
-                e => { e.stopImmediatePropagation(); e.preventDefault(); }, true);
-            window.addEventListener('blur',
-                e => { e.stopImmediatePropagation(); e.preventDefault(); }, true);
-        """)
-
-        await login(page)
+        context, page = await new_session()
 
         quiz_count  = 0
         theme_fails = 0
@@ -152,8 +155,18 @@ async def main(max_quizzes: int, headless: bool) -> None:
                 await go_to_thematic_news(page)
 
                 ok = await pick_random_theme(page)
-                if not ok:
+                if ok:
+                    theme_fails = 0
+                else:
                     theme_fails += 1
+                    if theme_fails >= 2:
+                        # Page bloquée (spinner / page quiz sans menu) → session neuve
+                        log("Page bloquée → nouvelle session + reconnexion", "WARN")
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                        context, page = await new_session()
                     record_click_failure()
                     # Trop d'échecs consécutifs → probablement déconnecté
                     if get_click_failures() >= MAX_CLICK_FAILURES_BEFORE_RELOGIN:
@@ -184,7 +197,9 @@ async def main(max_quizzes: int, headless: bool) -> None:
 
                 reset_click_failures()
                 human_sleep(*config.NAV)
-                await skip_to_test(page)
+                if not await skip_to_test(page):
+                    log("Test non ouvert → on passe à un autre quiz", "WARN")
+                    continue
 
                 quiz_count += 1
                 log(f"═══ QUIZ #{quiz_count}/{max_quizzes} ══════════════════════", "STEP")
@@ -235,8 +250,7 @@ async def main(max_quizzes: int, headless: bool) -> None:
                         pass
                 else:
                     try:
-                        await page.goto(config.BASE_URL, wait_until="networkidle")
-                        await asyncio.sleep(3)
+                        await spa_goto(page, "/home")
                     except Exception:
                         pass
 

@@ -218,14 +218,81 @@ async def login(page: Page) -> None:
 #  NAVIGATION VERS LES QUIZ
 # ───────────────────────────────────────────────────────────
 
+THEMES_LINK = "a[href='/workshop/news-based-lessons/video-by-topics']"
+
+
+async def spa_goto(page: Page, path: str, wait: float = 4.0) -> None:
+    """
+    Navigation interne à l'app React (pushState) SANS recharger la page.
+    Depuis fin 2026, un page.goto() après le login reste bloqué indéfiniment
+    sur le spinner de chargement → ne jamais recharger la page une fois connecté.
+    """
+    await page.evaluate(
+        "path => { history.pushState({}, '', path); dispatchEvent(new PopStateEvent('popstate')); }",
+        path,
+    )
+    await asyncio.sleep(wait)
+
+
+async def _leave_quiz_page(page: Page) -> None:
+    """Sur une page quiz/document (sans menu latéral) : clique la croix ✕ ou le lien accueil."""
+    if await page.locator(THEMES_LINK).count():
+        return
+    await dismiss_overlays(page)
+    for sel in ["button:has-text('Continuer')", "button:has-text('Terminer')",
+                "header button:has(svg)", "[class*='appBar'] button:has(svg)",
+                "button[aria-label*='close' i]", "button[aria-label*='fermer' i]",
+                "a[href='/home']"]:
+        try:
+            el = page.locator(sel).last
+            if await el.is_visible():
+                await el.click(timeout=4000)
+                await asyncio.sleep(2.5)
+                await dismiss_overlays(page)   # éventuelle confirmation "Quitter ?"
+                for confirm in ["button:has-text('Quitter')", "button:has-text('Oui')",
+                                "button:has-text('Confirmer')"]:
+                    c = page.locator(confirm).first
+                    if await c.is_visible():
+                        await c.click(timeout=3000)
+                        await asyncio.sleep(2)
+                if await page.locator(THEMES_LINK).count():
+                    return
+        except Exception:
+            pass
+    await spa_goto(page, "/home")
+
+
+async def _click_themes_menu(page: Page) -> bool:
+    """Navigation SPA via le menu latéral (un page.goto direct reste bloqué sur le spinner)."""
+    await _leave_quiz_page(page)
+    link = page.locator(THEMES_LINK).first
+    if not await link.is_visible():
+        # Le lien est dans le sous-menu replié "News vidéo et audio"
+        await page.get_by_text("News vidéo et audio").first.click(timeout=10000)
+        await asyncio.sleep(1.5)
+    await link.click(timeout=10000)
+    await page.wait_for_selector("a[href*='/video-by-theme/']", timeout=20000)
+    return True
+
+
 async def go_to_thematic_news(page: Page) -> None:
     log("Navigation → News thématiques", "STEP")
-    await page.goto(
-        f"{config.BASE_URL}/workshop/news-based-lessons/video-by-topics",
-        wait_until="networkidle",
-    )
-    await asyncio.sleep(2)
-    log("Sur la page News thématiques", "OK")
+    for attempt in range(2):
+        try:
+            await _click_themes_menu(page)
+            await asyncio.sleep(1)
+            log("Sur la page News thématiques", "OK")
+            return
+        except Exception as e:
+            log(f"Menu News thématiques indisponible ({type(e).__name__}) → navigation interne", "WARN")
+            await spa_goto(page, "/workshop/news-based-lessons/video-by-topics")
+            try:
+                await page.wait_for_selector("a[href*='/video-by-theme/']", timeout=15000)
+                log("Sur la page News thématiques", "OK")
+                return
+            except Exception:
+                await spa_goto(page, "/home")
+    log("Impossible d'atteindre News thématiques", "WARN")
 
 
 async def pick_random_theme(page: Page) -> bool:
@@ -295,9 +362,64 @@ async def pick_unfinished_quiz(page: Page) -> bool:
     return True
 
 
+async def dismiss_overlays(page: Page) -> None:
+    """
+    Ferme les pop-ups qui recouvrent la page (MuiBackdrop) et bloquent les clics :
+    modale d'accueil "Votre interface d'étude" → bouton "Démarrer", bandeau cookies.
+    """
+    for sel in ["#cky-btn-reject",
+                "div[role='dialog'] button:has-text('Démarrer')",
+                "button:has-text('Démarrer')",
+                "div[role='dialog'] button:has-text('Fermer')",
+                "div[role='dialog'] button:has-text('OK')"]:
+        try:
+            btn = page.locator(sel).first
+            if await btn.is_visible():
+                await btn.click(timeout=4000)
+                log(f"  Pop-up fermée ({sel})", "INFO")
+                await asyncio.sleep(1)
+        except Exception:
+            pass
+    # Visite guidée react-joyride "Quelques précieux conseils" (overlay qui bloque les clics)
+    had_tour = bool(await page.locator(".react-joyride__overlay, .tour_step__container").count())
+    for _ in range(6):
+        if not await page.locator(".react-joyride__overlay, .tour_step__container").count():
+            break
+        closed = False
+        for sel in [".tour_step__header button", ".tour_step__header [class*='close']",
+                    ".tour_step__header svg", "button[aria-label='Close']",
+                    ".tour_step__footer button"]:   # "Suivant" en dernier recours
+            try:
+                btn = page.locator(sel).last
+                if await btn.is_visible():
+                    await btn.click(timeout=3000)
+                    closed = True
+                    await asyncio.sleep(0.8)
+                    break
+            except Exception:
+                pass
+        if not closed:
+            break
+    if await page.locator(".react-joyride__overlay, .tour_step__container").count():
+        # Toujours là → on retire l'overlay du DOM
+        await page.evaluate("""() => document.querySelectorAll(
+            '.react-joyride__overlay, .react-joyride__spotlight, .react-joyride__step, .tour__container'
+        ).forEach(e => e.remove())""")
+        log("  Visite guidée retirée (JS)", "INFO")
+    elif had_tour:
+        log("  Visite guidée fermée", "INFO")
+
+    if await page.locator(".MuiBackdrop-root:visible").count():
+        await page.keyboard.press("Escape")
+        await asyncio.sleep(0.8)
+    await page.evaluate("window.scrollTo(0, 0)")
+
+
 async def skip_to_test(page: Page) -> bool:
     """Passe la vidéo et clique sur 'Test de compréhension'."""
     log("Passage au test de compréhension...", "STEP")
+    await asyncio.sleep(2)
+    await dismiss_overlays(page)
     for sel in [
         "[class*='testTab']", "[class*='appBarTabs__testTab']", "[class*='test_tab']",
         "button:has-text('Test de compréhension')", "span:has-text('Test de compréhension')",
@@ -307,10 +429,26 @@ async def skip_to_test(page: Page) -> bool:
         if btn and await btn.is_visible():
             human_sleep(*config.CLICK)
             ok = await robust_click(page, btn, "test de compréhension")
-            if ok:
-                await page.wait_for_load_state("networkidle")
-                await asyncio.sleep(2)
+            if ok and await _quiz_loaded(page):
                 log("Test de compréhension lancé", "OK")
                 return True
-    log("Bouton 'Test de compréhension' non trouvé — peut-être déjà dessus", "WARN")
+            if ok:
+                log(f"  Clic sans effet ({sel}) → essai suivant", "WARN")
+    if await _quiz_loaded(page, timeout=2000):
+        log("Déjà sur le test de compréhension", "OK")
+        return True
+    log("Impossible d'ouvrir le test de compréhension", "WARN")
     return False
+
+
+async def _quiz_loaded(page: Page, timeout: int = 12000) -> bool:
+    """Vrai si une question de quiz est réellement affichée (URL /quiz/ ou titre de question)."""
+    try:
+        await page.wait_for_selector(
+            "h2[class*='question__title'], div[class*='answer-container']",
+            state="visible", timeout=timeout,
+        )
+        await asyncio.sleep(1)
+        return True
+    except Exception:
+        return False
